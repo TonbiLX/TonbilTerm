@@ -44,7 +44,7 @@ class Settings(BaseSettings):
     # Auth
     jwt_secret: str = "change-me-in-production-use-openssl-rand-hex-32"
     jwt_algorithm: str = "HS256"
-    jwt_expire_hours: int = 24
+    jwt_expire_hours: int = 720
 
     # Hava durumu
     weather_lat: float = 39.93

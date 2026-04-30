@@ -7,8 +7,6 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
 import com.tonbil.termostat.data.api.TonbilApi
 import com.tonbil.termostat.data.api.WebSocketClient
 import com.tonbil.termostat.data.model.*
@@ -26,42 +24,71 @@ class TonbilRepository(
 ) {
     companion object {
         private const val TAG = "TonbilRepository"
-        private const val ENCRYPTED_PREFS_NAME = "tonbil_secure_prefs"
-        private const val ENCRYPTED_TOKEN_KEY = "auth_token"
+        // Plain SharedPreferences — EncryptedSharedPreferences keystore-rotation ile
+        // token'i kaybediyordu. JWT zaten gec gec orunlu, plain prefs yeterli.
+        private const val AUTH_PREFS_NAME = "tonbil_auth_prefs"
+        private const val TOKEN_KEY = "auth_token"
         private val SERVER_URL_KEY = stringPreferencesKey("server_url")
         private val EMAIL_KEY = stringPreferencesKey("email")
         private val PROFILE_KEY = stringPreferencesKey("heating_profile")
     }
 
-    private val encryptedPrefs: SharedPreferences = createEncryptedPrefs(context)
+    private val authPrefs: SharedPreferences =
+        context.getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE)
 
-    private fun createEncryptedPrefs(context: Context): SharedPreferences {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        return EncryptedSharedPreferences.create(
-            context,
-            ENCRYPTED_PREFS_NAME,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
+    // Eski EncryptedSharedPreferences'tan token tasi (varsa); ardindan onu temizle
+    private val initialToken: String? = run {
+        val existing = readTokenSafe()
+        if (existing != null) return@run existing
+        // Migrate from old encrypted prefs if file exists (best-effort)
+        try {
+            val oldPrefs = context.getSharedPreferences("tonbil_secure_prefs", Context.MODE_PRIVATE)
+            val migrated = oldPrefs.getString("auth_token", null)
+            if (migrated != null && migrated.length > 20 && migrated.contains(".")) {
+                authPrefs.edit().putString(TOKEN_KEY, migrated).commit()
+                Log.d(TAG, "Token eski prefs'ten tasindi")
+                migrated
+            } else null
+        } catch (e: Exception) {
+            Log.w(TAG, "Eski prefs okunamadi: ${e.message}")
+            null
+        }
     }
 
-    // ── Token Management (EncryptedSharedPreferences) ──
+    // ── Token Management (plain SharedPreferences) ──
 
-    private val _tokenState = MutableStateFlow(encryptedPrefs.getString(ENCRYPTED_TOKEN_KEY, null))
+    private val _tokenState = MutableStateFlow(initialToken)
     val tokenFlow: Flow<String?> = _tokenState
 
-    fun getToken(): String? = encryptedPrefs.getString(ENCRYPTED_TOKEN_KEY, null)
+    init {
+        // KRITIK: Token'i diskten okuyup hemen api'ye yukle.
+        // Aksi halde MainActivity'de fire-and-forget API cagrilari (orn. getEnergyAlerts)
+        // splash henuz restoreToken() cagirmadan once tetikleniyor → cookie gitmiyor →
+        // 401 → token temizleniyor → login ekrani.
+        if (initialToken != null) {
+            api.setToken(initialToken)
+            Log.d(TAG, "Init: token api'ye yuklendi (len=${initialToken.length})")
+        }
+    }
+
+    private fun readTokenSafe(): String? = try {
+        authPrefs.getString(TOKEN_KEY, null)
+    } catch (e: Exception) {
+        Log.w(TAG, "Token okuma hatasi: ${e.message}")
+        null
+    }
+
+    fun getToken(): String? = readTokenSafe()
 
     fun saveToken(token: String) {
-        encryptedPrefs.edit().putString(ENCRYPTED_TOKEN_KEY, token).apply()
+        // commit() — synchronous; force-close olsa bile diske yazılmış olur
+        val ok = authPrefs.edit().putString(TOKEN_KEY, token).commit()
+        Log.d(TAG, "Token kaydedildi (commit=$ok, len=${token.length})")
         _tokenState.value = token
     }
 
     fun clearToken() {
-        encryptedPrefs.edit().remove(ENCRYPTED_TOKEN_KEY).apply()
+        authPrefs.edit().remove(TOKEN_KEY).commit()
         _tokenState.value = null
         api.setToken(null)
     }

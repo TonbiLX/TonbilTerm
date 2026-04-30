@@ -55,16 +55,25 @@ fun SplashScreen(
     }
 
     LaunchedEffect(Unit) {
-        delay(1000)
+        delay(800)
         // Sunucu keşfi — erişilebilir adresi bul
         repository.discoverAndConnect()
-        delay(500)
+
         val isLoggedIn = repository.isLoggedIn().first()
-        if (isLoggedIn) {
-            repository.restoreToken()
+        if (!isLoggedIn) {
+            onNavigateToLogin()
+            return@LaunchedEffect
+        }
+
+        // Token'ı restore et + sunucuda doğrula (token expired ise login'e at)
+        repository.restoreToken()
+        val meResult = repository.getMe()
+        if (meResult.isSuccess) {
             repository.ensureWebSocketConnected()
             onNavigateToDashboard()
         } else {
+            // Token gecersiz/expired — token'i temizle, login'e yonlendir
+            repository.clearToken()
             onNavigateToLogin()
         }
     }
