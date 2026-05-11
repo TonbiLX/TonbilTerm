@@ -7,19 +7,30 @@ obtain MQTT credentials stored in NVS.
 Security model:
 - First-time registration is open (any ESP32 can register)
 - Admin endpoints require JWT authentication
-- MQTT passwords are bcrypt-hashed in PostgreSQL
-- Device tokens are JWTs with 1-year expiry
+- MQTT passwords are SHA-256 hashed in PostgreSQL (record-only;
+  device authenticates via plain credentials at MQTT broker)
+- Device tokens are JWTs with 1-year expiry (self-verifying);
+  the SHA-256 hash in `device_tokens` is for identification only
 - All actions logged to audit_log
+
+NOTE on hash choice: We use SHA-256 here, NOT bcrypt. Reasons:
+  1) The hashes are never verified (no plaintext comparison anywhere).
+     They exist purely as identifiers/audit records in the DB.
+  2) bcrypt 5.x + passlib 1.7.4 have a known incompatibility
+     (`detect_wrap_bug` raises "password cannot be longer than 72 bytes")
+     that previously caused ALL provisioning to fail mid-write,
+     leaving the mosquitto passwd file in a corrupted state.
+  3) Real device auth is performed by mosquitto (PBKDF2-SHA512)
+     and JWT signature verification — both already strong.
 """
 
+import hashlib
 import logging
 import os
 import re
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-
-import hashlib
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from jose import jwt
@@ -37,14 +48,22 @@ from app.services.mqtt_credentials import (
     generate_credentials,
     generate_mqtt_username,
     remove_from_mosquitto,
+    restore_passwd_and_acl,
+    snapshot_passwd_and_acl,
 )
 
 logger = logging.getLogger("tonbil.provisioning")
 router = APIRouter()
 
+
 def _hash_secret(secret: str) -> str:
-    """SHA256 hash for DB storage (MQTT auth is done by Mosquitto passwd file)."""
-    return hashlib.sha256(secret.encode()).hexdigest()
+    """SHA-256 hex hash of a secret.
+
+    Used for storing identifiers in `devices.mqtt_password_hash` and
+    `device_tokens.token_hash`. NEVER used for verification — those
+    paths use mosquitto's own PBKDF2 check and JWT signature respectively.
+    """
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 # Rate limiting: IP bazli kayit denemesi takibi
 _register_attempts: dict[str, list[float]] = defaultdict(list)
@@ -206,17 +225,26 @@ async def register_device(
     existing = result.scalar_one_or_none()
 
     if existing and existing.mqtt_user:
-        # Device already provisioned — re-provision with new credentials
-        # (device may have been reflashed and lost stored credentials)
-        logger.info("Re-provisioning existing device: %s", device_id)
-        # Deactivate old tokens
-        await session.execute(
+        # Check if device has an active token
+        token_result = await session.execute(
             text(
-                "UPDATE device_tokens SET is_active = false "
-                "WHERE device_id = :did"
+                "SELECT id FROM device_tokens "
+                "WHERE device_id = :did AND is_active = true "
+                "LIMIT 1"
             ),
             {"did": device_id},
         )
+        if token_result.scalar_one_or_none() is not None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "DEVICE_ALREADY_PROVISIONED",
+                    "message": (
+                        f"Device {device_id} is already provisioned. "
+                        "Use DELETE to revoke, then re-register."
+                    ),
+                },
+            )
 
     # Generate MQTT credentials
     creds = generate_credentials(device_id)
@@ -224,9 +252,17 @@ async def register_device(
     mqtt_password = creds["password"]
     topics = creds["topics"]
 
+    # Snapshot mosquitto passwd/ACL BEFORE any modifications so we can
+    # roll back atomically if anything fails after this point. This is
+    # the safety net that prevents a half-failed registration from
+    # corrupting credential files for OTHER devices.
+    _mqtt_snapshot = snapshot_passwd_and_acl()
+
     # Add to Mosquitto passwd file
     if not add_to_mosquitto(mqtt_username, mqtt_password):
         logger.error("Failed to add MQTT credentials for: %s", device_id)
+        # Defensive: restore in case partial write happened despite atomic helper
+        restore_passwd_and_acl(_mqtt_snapshot)
         raise HTTPException(
             status_code=500,
             detail={
@@ -238,100 +274,133 @@ async def register_device(
     # Add ACL entry
     add_acl_entry(mqtt_username, device_id)
 
-    # Generate device token (JWT)
-    device_token = _create_device_token(device_id, device_type)
+    # From this point on, ANY failure must roll back the mosquitto passwd/ACL
+    # files we just modified. Otherwise we'd leave the broker in a state where
+    # this device's user exists but DB doesn't know about it (or worse, the
+    # passwd write was half-flushed and corrupts the file for everyone).
+    try:
+        # Generate device token (JWT)
+        device_token = _create_device_token(device_id, device_type)
 
-    # Hash password and token for DB storage
-    password_hash = _hash_secret(mqtt_password)
-    token_hash = _hash_secret(device_token[:72])  # bcrypt max 72 chars
+        # Hash password and token for DB storage (identification only,
+        # never used for verification — see module docstring)
+        password_hash = _hash_secret(mqtt_password)
+        token_hash = _hash_secret(device_token)
 
-    now = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
 
-    # Create or update device record
-    if existing:
-        existing.mqtt_user = mqtt_username
-        existing.firmware_version = body.firmware_version
-        existing.type = device_type
+        # Create or update device record
+        if existing:
+            existing.mqtt_user = mqtt_username
+            existing.firmware_version = body.firmware_version
+            existing.type = device_type
 
-        # Update provisioning columns via raw SQL (ORM model may not have them yet)
+            # Update provisioning columns via raw SQL (ORM model may not have them yet)
+            await session.execute(
+                text(
+                    "UPDATE devices SET "
+                    "mqtt_username = :mqtt_username, "
+                    "mqtt_password_hash = :password_hash, "
+                    "device_token = :device_token, "
+                    "provisioned_at = :now "
+                    "WHERE device_id = :device_id"
+                ),
+                {
+                    "mqtt_username": mqtt_username,
+                    "password_hash": password_hash,
+                    "device_token": device_token[:50],  # store prefix for identification
+                    "now": now,
+                    "device_id": device_id,
+                },
+            )
+        else:
+            # Insert new device
+            new_device = Device(
+                device_id=device_id,
+                name=f"{device_type.capitalize()} {device_id}",
+                type=device_type,
+                mqtt_user=mqtt_username,
+                firmware_version=body.firmware_version,
+            )
+            session.add(new_device)
+            await session.flush()  # get the insert to complete before raw SQL
+
+            await session.execute(
+                text(
+                    "UPDATE devices SET "
+                    "mqtt_username = :mqtt_username, "
+                    "mqtt_password_hash = :password_hash, "
+                    "device_token = :device_token, "
+                    "provisioned_at = :now "
+                    "WHERE device_id = :device_id"
+                ),
+                {
+                    "mqtt_username": mqtt_username,
+                    "password_hash": password_hash,
+                    "device_token": device_token[:50],
+                    "now": now,
+                    "device_id": device_id,
+                },
+            )
+
+        # Deactivate old tokens for this device
         await session.execute(
             text(
-                "UPDATE devices SET "
-                "mqtt_username = :mqtt_username, "
-                "mqtt_password_hash = :password_hash, "
-                "device_token = :device_token, "
-                "provisioned_at = :now "
-                "WHERE device_id = :device_id"
+                "UPDATE device_tokens SET is_active = false "
+                "WHERE device_id = :did"
             ),
-            {
-                "mqtt_username": mqtt_username,
-                "password_hash": password_hash,
-                "device_token": device_token[:50],  # store prefix for identification
-                "now": now,
-                "device_id": device_id,
-            },
+            {"did": device_id},
         )
-    else:
-        # Insert new device
-        new_device = Device(
-            device_id=device_id,
-            name=f"{device_type.capitalize()} {device_id}",
-            type=device_type,
-            mqtt_user=mqtt_username,
-            firmware_version=body.firmware_version,
-        )
-        session.add(new_device)
-        await session.flush()  # get the insert to complete before raw SQL
 
+        # Store new token record
         await session.execute(
             text(
-                "UPDATE devices SET "
-                "mqtt_username = :mqtt_username, "
-                "mqtt_password_hash = :password_hash, "
-                "device_token = :device_token, "
-                "provisioned_at = :now "
-                "WHERE device_id = :device_id"
+                "INSERT INTO device_tokens (device_id, token_hash, expires_at, is_active) "
+                "VALUES (:device_id, :token_hash, :expires_at, true)"
             ),
             {
-                "mqtt_username": mqtt_username,
-                "password_hash": password_hash,
-                "device_token": device_token[:50],
-                "now": now,
                 "device_id": device_id,
+                "token_hash": token_hash,
+                "expires_at": now + timedelta(days=DEVICE_TOKEN_EXPIRE_DAYS),
             },
         )
 
-    # Deactivate old tokens for this device
-    await session.execute(
-        text(
-            "UPDATE device_tokens SET is_active = false "
-            "WHERE device_id = :did"
-        ),
-        {"did": device_id},
-    )
+        # Audit log
+        await _log_audit(
+            session,
+            device_id,
+            "device.provisioned",
+            new_value=f"type={device_type} mqtt_user={mqtt_username}",
+        )
 
-    # Store new token record
-    await session.execute(
-        text(
-            "INSERT INTO device_tokens (device_id, token_hash, expires_at, is_active) "
-            "VALUES (:device_id, :token_hash, :expires_at, true)"
-        ),
-        {
-            "device_id": device_id,
-            "token_hash": token_hash,
-            "expires_at": now + timedelta(days=DEVICE_TOKEN_EXPIRE_DAYS),
-        },
-    )
-
-    # Audit log
-    await _log_audit(
-        session,
-        device_id,
-        "device.provisioned",
-        new_value=f"type={device_type} mqtt_user={mqtt_username}",
-    )
-
-    await session.commit()
+        await session.commit()
+    except Exception as e:
+        # ROLLBACK MOSQUITTO CREDENTIALS — DB rollback happens automatically
+        # via FastAPI's session dependency, but mosquitto file changes don't.
+        logger.exception(
+            "Provisioning failed for %s after MQTT credentials were added — "
+            "restoring passwd/ACL from snapshot. Error: %s",
+            device_id,
+            e,
+        )
+        try:
+            restore_passwd_and_acl(_mqtt_snapshot)
+        except Exception:
+            logger.exception(
+                "CRITICAL: mosquitto rollback ALSO failed for %s — "
+                "manual passwd inspection required",
+                device_id,
+            )
+        # Re-raise as 500 so client knows it failed (and we keep stack trace in logs)
+        if isinstance(e, HTTPException):
+            raise
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": "PROVISIONING_FAILED",
+                "message": f"Provisioning failed for {device_id}; credentials rolled back.",
+            },
+        ) from e
 
     # Determine MQTT host to return to device
     # Use the external-facing MQTT host, not the Docker internal name
@@ -517,8 +586,12 @@ async def regenerate_credentials(
     new_password = creds["password"]
     topics = creds["topics"]
 
+    # Snapshot for rollback
+    _mqtt_snapshot = snapshot_passwd_and_acl()
+
     # Update Mosquitto passwd file
     if not add_to_mosquitto(mqtt_username, new_password):
+        restore_passwd_and_acl(_mqtt_snapshot)
         raise HTTPException(
             status_code=500,
             detail={
@@ -527,65 +600,84 @@ async def regenerate_credentials(
             },
         )
 
-    # Generate new device token
-    device_token = _create_device_token(device_id, device.type)
+    try:
+        # Generate new device token
+        device_token = _create_device_token(device_id, device.type)
 
-    # Hash for storage
-    password_hash = pwd_context.hash(new_password)
-    token_hash = _hash_secret(device_token[:72])
+        # Hash for storage (identification only — not for verification; see module docstring)
+        password_hash = _hash_secret(new_password)
+        token_hash = _hash_secret(device_token)
 
-    now = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
 
-    # Update device record
-    device.mqtt_user = mqtt_username
-    await session.execute(
-        text(
-            "UPDATE devices SET "
-            "mqtt_username = :mqtt_username, "
-            "mqtt_password_hash = :password_hash, "
-            "device_token = :device_token, "
-            "provisioned_at = :now "
-            "WHERE device_id = :device_id"
-        ),
-        {
-            "mqtt_username": mqtt_username,
-            "password_hash": password_hash,
-            "device_token": device_token[:50],
-            "now": now,
-            "device_id": device_id,
-        },
-    )
+        # Update device record
+        device.mqtt_user = mqtt_username
+        await session.execute(
+            text(
+                "UPDATE devices SET "
+                "mqtt_username = :mqtt_username, "
+                "mqtt_password_hash = :password_hash, "
+                "device_token = :device_token, "
+                "provisioned_at = :now "
+                "WHERE device_id = :device_id"
+            ),
+            {
+                "mqtt_username": mqtt_username,
+                "password_hash": password_hash,
+                "device_token": device_token[:50],
+                "now": now,
+                "device_id": device_id,
+            },
+        )
 
-    # Deactivate old tokens, create new one
-    await session.execute(
-        text(
-            "UPDATE device_tokens SET is_active = false "
-            "WHERE device_id = :did"
-        ),
-        {"did": device_id},
-    )
+        # Deactivate old tokens, create new one
+        await session.execute(
+            text(
+                "UPDATE device_tokens SET is_active = false "
+                "WHERE device_id = :did"
+            ),
+            {"did": device_id},
+        )
 
-    await session.execute(
-        text(
-            "INSERT INTO device_tokens (device_id, token_hash, expires_at, is_active) "
-            "VALUES (:device_id, :token_hash, :expires_at, true)"
-        ),
-        {
-            "device_id": device_id,
-            "token_hash": token_hash,
-            "expires_at": now + timedelta(days=DEVICE_TOKEN_EXPIRE_DAYS),
-        },
-    )
+        await session.execute(
+            text(
+                "INSERT INTO device_tokens (device_id, token_hash, expires_at, is_active) "
+                "VALUES (:device_id, :token_hash, :expires_at, true)"
+            ),
+            {
+                "device_id": device_id,
+                "token_hash": token_hash,
+                "expires_at": now + timedelta(days=DEVICE_TOKEN_EXPIRE_DAYS),
+            },
+        )
 
-    # Audit log
-    await _log_audit(
-        session,
-        device_id,
-        "device.credentials_regenerated",
-        new_value=f"mqtt_user={mqtt_username}",
-    )
+        # Audit log
+        await _log_audit(
+            session,
+            device_id,
+            "device.credentials_regenerated",
+            new_value=f"mqtt_user={mqtt_username}",
+        )
 
-    await session.commit()
+        await session.commit()
+    except Exception as e:
+        logger.exception(
+            "regenerate_credentials failed for %s after MQTT update — rolling back",
+            device_id,
+        )
+        try:
+            restore_passwd_and_acl(_mqtt_snapshot)
+        except Exception:
+            logger.exception("CRITICAL: mosquitto rollback failed for %s", device_id)
+        if isinstance(e, HTTPException):
+            raise
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": "REGENERATE_FAILED",
+                "message": f"Credential regeneration failed for {device_id}; rolled back.",
+            },
+        ) from e
 
     mqtt_host = settings.mqtt_external_host
 

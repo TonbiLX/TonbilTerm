@@ -3,6 +3,11 @@
 Manages Mosquitto password file and ACL entries for dynamically
 provisioned ESP32 devices. The passwd file is on a shared Docker
 volume between the API and Mosquitto containers.
+
+SAFETY: All file writes are atomic (write-tmp + fsync + rename).
+A partial write or a crash mid-write cannot corrupt the live file
+or produce NULL bytes — the file always contains either the old
+content or the new content, never something in between.
 """
 
 import base64
@@ -12,6 +17,7 @@ import os
 import secrets
 import string
 import subprocess
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger("tonbil.mqtt_credentials")
@@ -31,6 +37,101 @@ MOSQUITTO_SALT_LENGTH = 12
 MOSQUITTO_KEY_LENGTH = 64
 
 
+# ---------------------------------------------------------------------------
+# Atomic file I/O helpers
+# ---------------------------------------------------------------------------
+def _atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
+    """Atomically write text to a file.
+
+    Guarantees that the target file contains either the OLD content or the
+    NEW content — never a partial write, never NULL bytes from an extent
+    allocated-but-not-written. Used for passwd and ACL files which are
+    consumed by mosquitto and must always be parseable.
+
+    Implementation:
+        1. Create a temp file in the same directory (so rename is atomic on
+           the same filesystem).
+        2. Write content + flush + os.fsync (force kernel to disk).
+        3. Chmod to desired mode.
+        4. os.replace() — POSIX atomic rename.
+        5. fsync parent directory to ensure rename hits disk.
+
+    Raises:
+        OSError: if the temp file or rename fails.
+    """
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+
+    # NamedTemporaryFile-style but we manage cleanup ourselves
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, str(path))  # atomic on POSIX
+        # fsync the directory so the rename is durable
+        try:
+            dir_fd = os.open(str(parent), os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except (OSError, AttributeError):
+            # Best effort — not all filesystems support directory fsync
+            pass
+    except Exception:
+        # Cleanup tmp on any failure
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_append_text(path: Path, content: str, mode: int = 0o600) -> None:
+    """Atomically append text to a file (read-modify-write).
+
+    A naive `open(path, "a")` is NOT atomic — a partial write can leave the
+    file with an unterminated last line. This helper reads the current
+    content, concatenates, then atomically writes the result.
+    """
+    existing = ""
+    if path.exists():
+        existing = path.read_text(encoding="utf-8")
+    _atomic_write_text(path, existing + content, mode=mode)
+
+
+def _snapshot_text(path: Path) -> str | None:
+    """Take an in-memory snapshot of a file's content (for rollback)."""
+    if not path.exists():
+        return None
+    return path.read_text(encoding="utf-8")
+
+
+def _restore_snapshot(path: Path, snapshot: str | None, mode: int = 0o600) -> None:
+    """Restore a file from a snapshot taken with _snapshot_text()."""
+    if snapshot is None:
+        # File didn't exist before — remove if we created one
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError as e:
+            logger.warning("Could not remove file during rollback: %s", e)
+        return
+    try:
+        _atomic_write_text(path, snapshot, mode=mode)
+    except Exception as e:
+        logger.error("Rollback failed for %s: %s", path, e)
+
+
+# ---------------------------------------------------------------------------
+# Credential generation
+# ---------------------------------------------------------------------------
 def generate_password() -> str:
     """Generate a cryptographically secure random password.
 
@@ -46,114 +147,6 @@ def generate_mqtt_username(device_id: str) -> str:
     Format: dev_{device_id}
     """
     return f"dev_{device_id}"
-
-
-def add_to_mosquitto(username: str, password: str) -> bool:
-    """Add or update a user in the Mosquitto passwd file.
-
-    Generates a Mosquitto-compatible PBKDF2-SHA512 hash in pure Python
-    and writes it to the shared passwd file on the Docker volume.
-
-    Args:
-        username: MQTT username (e.g., "dev_sensor-A1B2")
-        password: Plain-text password to hash
-
-    Returns:
-        True if successful, False otherwise
-    """
-    passwd_path = Path(MQTT_PASSWD_FILE)
-
-    # Generate Mosquitto-compatible PBKDF2-SHA512 hash in Python
-    # (API container does not have mosquitto_passwd binary)
-    try:
-        _write_passwd_entry(passwd_path, username, password)
-        _signal_mosquitto_reload()
-        return True
-    except Exception as e:
-        logger.error("Failed to write passwd file: %s", e)
-        return False
-
-
-def remove_from_mosquitto(username: str) -> bool:
-    """Remove a user from the Mosquitto passwd file.
-
-    Args:
-        username: MQTT username to remove
-
-    Returns:
-        True if successful, False otherwise
-    """
-    passwd_path = Path(MQTT_PASSWD_FILE)
-
-    # Remove line from passwd file directly (no mosquitto_passwd binary in API container)
-    try:
-        if not passwd_path.exists():
-            logger.warning("Passwd file not found: %s", passwd_path)
-            return False
-
-        lines = passwd_path.read_text().splitlines()
-        filtered = [
-            line
-            for line in lines
-            if not line.startswith(f"{username}:")
-        ]
-
-        if len(filtered) == len(lines):
-            logger.warning("User not found in passwd file: %s", username)
-            return False
-
-        passwd_path.write_text("\n".join(filtered) + "\n")
-        logger.info("MQTT credential removed from passwd file: %s", username)
-
-        _remove_acl_entry(username)
-        _signal_mosquitto_reload()
-        return True
-    except Exception as e:
-        logger.error("Failed to remove from passwd file: %s", e)
-        return False
-
-
-def add_acl_entry(username: str, device_id: str) -> bool:
-    """Add device-specific ACL entry to Mosquitto ACL file.
-
-    Each device gets write access to its own telemetry/status topics
-    and read access to its command/config topics.
-
-    Args:
-        username: MQTT username (e.g., "dev_sensor-A1B2")
-        device_id: Device identifier (e.g., "sensor-A1B2")
-
-    Returns:
-        True if successful
-    """
-    acl_path = Path(MQTT_ACL_FILE)
-
-    acl_block = f"""
-# --- Device: {device_id} (auto-provisioned) ---
-user {username}
-topic write tonbil/devices/{device_id}/telemetry
-topic write tonbil/devices/{device_id}/status
-topic read tonbil/devices/{device_id}/command
-topic read tonbil/devices/{device_id}/config
-topic read tonbil/system/time
-"""
-
-    try:
-        # Check if entry already exists
-        if acl_path.exists():
-            existing = acl_path.read_text()
-            if f"user {username}" in existing:
-                logger.info("ACL entry already exists for: %s", username)
-                return True
-
-        with open(acl_path, "a") as f:
-            f.write(acl_block)
-
-        logger.info("ACL entry added for: %s (%s)", username, device_id)
-        return True
-    except Exception as e:
-        logger.error("Failed to add ACL entry: %s", e)
-        return False
 
 
 def generate_credentials(device_id: str) -> dict:
@@ -182,23 +175,14 @@ def generate_credentials(device_id: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Mosquitto PBKDF2-SHA512 hashing (pure Python)
+# ---------------------------------------------------------------------------
 def _mosquitto_hash_password(password: str) -> str:
     """Generate a Mosquitto-compatible PBKDF2-SHA512 password hash.
 
     Mosquitto password file format (v7):
         $7$<iterations>$<base64_salt>$<base64_hash>
-
-    Where:
-        - $7$ identifies PBKDF2-SHA512 algorithm
-        - iterations is the PBKDF2 iteration count (decimal, default 101)
-        - salt is 12 random bytes, base64-encoded
-        - hash is PBKDF2-SHA512 output (64 bytes), base64-encoded
-
-    Args:
-        password: Plain-text password to hash
-
-    Returns:
-        Mosquitto-compatible hash string (e.g., "$7$101$base64salt$base64hash")
     """
     salt = secrets.token_bytes(MOSQUITTO_SALT_LENGTH)
     dk = hashlib.pbkdf2_hmac(
@@ -213,42 +197,148 @@ def _mosquitto_hash_password(password: str) -> str:
     return f"{MOSQUITTO_HASH_PREFIX}{MOSQUITTO_HASH_ITERATIONS}${salt_b64}${hash_b64}"
 
 
+# ---------------------------------------------------------------------------
+# Public API: add / remove credentials
+# ---------------------------------------------------------------------------
+def add_to_mosquitto(username: str, password: str) -> bool:
+    """Add or update a user in the Mosquitto passwd file.
+
+    Generates a Mosquitto-compatible PBKDF2-SHA512 hash in pure Python
+    and writes it ATOMICALLY to the shared passwd file.
+
+    Returns:
+        True if successful, False otherwise
+    """
+    passwd_path = Path(MQTT_PASSWD_FILE)
+    try:
+        _write_passwd_entry(passwd_path, username, password)
+        _signal_mosquitto_reload()
+        return True
+    except Exception as e:
+        logger.error("Failed to write passwd file: %s", e)
+        return False
+
+
+def remove_from_mosquitto(username: str) -> bool:
+    """Remove a user from the Mosquitto passwd file (atomic)."""
+    passwd_path = Path(MQTT_PASSWD_FILE)
+    try:
+        if not passwd_path.exists():
+            logger.warning("Passwd file not found: %s", passwd_path)
+            return False
+
+        lines = passwd_path.read_text(encoding="utf-8").splitlines()
+        filtered = [
+            line
+            for line in lines
+            if not line.startswith(f"{username}:")
+        ]
+
+        if len(filtered) == len(lines):
+            logger.warning("User not found in passwd file: %s", username)
+            return False
+
+        _atomic_write_text(passwd_path, "\n".join(filtered) + "\n", mode=0o600)
+        logger.info("MQTT credential removed from passwd file: %s", username)
+
+        _remove_acl_entry(username)
+        _signal_mosquitto_reload()
+        return True
+    except Exception as e:
+        logger.error("Failed to remove from passwd file: %s", e)
+        return False
+
+
+def add_acl_entry(username: str, device_id: str) -> bool:
+    """Add device-specific ACL entry to Mosquitto ACL file (atomic)."""
+    acl_path = Path(MQTT_ACL_FILE)
+
+    acl_block = f"""
+# --- Device: {device_id} (auto-provisioned) ---
+user {username}
+topic write tonbil/devices/{device_id}/telemetry
+topic write tonbil/devices/{device_id}/status
+topic read tonbil/devices/{device_id}/command
+topic read tonbil/devices/{device_id}/config
+topic read tonbil/system/time
+"""
+
+    try:
+        # Check if entry already exists
+        if acl_path.exists():
+            existing = acl_path.read_text(encoding="utf-8")
+            if f"user {username}" in existing:
+                logger.info("ACL entry already exists for: %s", username)
+                return True
+
+        _atomic_append_text(acl_path, acl_block, mode=0o600)
+        logger.info("ACL entry added for: %s (%s)", username, device_id)
+        return True
+    except Exception as e:
+        logger.error("Failed to add ACL entry: %s", e)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Transactional helpers (for callers that want rollback on failure)
+# ---------------------------------------------------------------------------
+def snapshot_passwd_and_acl() -> dict:
+    """Take a snapshot of passwd and ACL for rollback purposes.
+
+    Returns a dict that can be passed to restore_passwd_and_acl() if a
+    subsequent operation fails partway through.
+    """
+    return {
+        "passwd": _snapshot_text(Path(MQTT_PASSWD_FILE)),
+        "acl": _snapshot_text(Path(MQTT_ACL_FILE)),
+    }
+
+
+def restore_passwd_and_acl(snapshot: dict) -> None:
+    """Restore passwd and ACL from a snapshot taken before a failed op."""
+    _restore_snapshot(Path(MQTT_PASSWD_FILE), snapshot.get("passwd"), mode=0o600)
+    _restore_snapshot(Path(MQTT_ACL_FILE), snapshot.get("acl"), mode=0o600)
+    _signal_mosquitto_reload()
+    logger.warning("MQTT passwd/ACL rolled back from snapshot")
+
+
+# ---------------------------------------------------------------------------
+# Internal: passwd entry writer (atomic, hashed)
+# ---------------------------------------------------------------------------
 def _write_passwd_entry(passwd_path: Path, username: str, password: str) -> None:
-    """Write or update a hashed entry in the passwd file.
+    """Write or update a hashed entry in the passwd file (ATOMIC).
 
     Generates a Mosquitto-compatible PBKDF2-SHA512 hash for the password.
     Removes existing entry for the username if present, then appends new one.
     """
-    lines = []
+    lines: list[str] = []
     if passwd_path.exists():
         lines = [
             line
-            for line in passwd_path.read_text().splitlines()
+            for line in passwd_path.read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.startswith(f"{username}:")
         ]
 
     hashed = _mosquitto_hash_password(password)
     lines.append(f"{username}:{hashed}")
 
-    passwd_path.write_text("\n".join(lines) + "\n")
+    _atomic_write_text(passwd_path, "\n".join(lines) + "\n", mode=0o600)
     logger.info("Wrote hashed passwd entry for: %s", username)
 
 
 def _remove_acl_entry(username: str) -> None:
-    """Remove ACL block for a specific user from the ACL file."""
+    """Remove ACL block for a specific user from the ACL file (atomic)."""
     acl_path = Path(MQTT_ACL_FILE)
-
     if not acl_path.exists():
         return
 
     try:
-        lines = acl_path.read_text().splitlines()
+        lines = acl_path.read_text(encoding="utf-8").splitlines()
         filtered = []
         skip_block = False
 
         for line in lines:
-            # Detect start of auto-provisioned device block
-            if line.strip().startswith(f"# --- Device:") and "(auto-provisioned)" in line:
+            if line.strip().startswith("# --- Device:") and "(auto-provisioned)" in line:
                 skip_block = True
                 continue
 
@@ -260,25 +350,19 @@ def _remove_acl_entry(username: str) -> None:
                 if line.strip() == "":
                     skip_block = False
                     continue
-                # Non-empty, non-topic line means new block
                 skip_block = False
 
             filtered.append(line)
 
-        acl_path.write_text("\n".join(filtered) + "\n")
+        _atomic_write_text(acl_path, "\n".join(filtered) + "\n", mode=0o600)
         logger.info("ACL entry removed for: %s", username)
     except Exception as e:
         logger.error("Failed to remove ACL entry: %s", e)
 
 
 def _signal_mosquitto_reload() -> None:
-    """Signal Mosquitto to reload its configuration.
-
-    Sends SIGHUP to the mosquitto process if we can find it,
-    otherwise logs a warning that manual reload is needed.
-    """
+    """Signal Mosquitto to reload its configuration via SIGHUP."""
     try:
-        # Send SIGHUP via pkill (works when API shares PID namespace or network)
         result = subprocess.run(
             ["pkill", "-HUP", "mosquitto"],
             capture_output=True,
