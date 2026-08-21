@@ -1,0 +1,39 @@
+# Satir sonu politikasi — Nextcloud ile git ayni klasoru paylastigi icin ZORUNLU.
+#
+# Neden: core.autocrlf ile git checkout'ta satir sonunu degistiriyor, Nextcloud ise
+# dosyayi bayt-bayt senkronize ediyor. Ikisi ayni dosyayi farkli goruyor ve Nextcloud
+# "conflicted copy" uretiyor (2026-08-22'de 51 dosyada yasandi). Asagida her tip icin
+# satir sonu SABITLENIR; boylece tum makinelerde bayt-esit olur ve catisma kalmaz.
+
+# Varsayilan: metin dosyalarini repoda LF tut, calisma agacinda da LF birak.
+* text=auto eol=lf
+
+# ── Windows'ta CRLF ZORUNLU olanlar ──
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+
+# ── LF ZORUNLU olanlar (Unix'te calistirilir) ──
+*.sh        text eol=lf
+gradlew     text eol=lf
+Dockerfile  text eol=lf
+*.conf      text eol=lf
+
+# ── Binary: git bunlari asla donusturmesin, diff denemesin ──
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.ico   binary
+*.gif   binary
+*.webp  binary
+*.pdf   binary
+*.apk   binary
+*.aab   binary
+*.jar   binary
+*.keystore binary
+*.jks   binary
+*.bin   binary
+*.zip   binary
+*.woff  binary
+*.woff2 binary
+*.ttf   binary

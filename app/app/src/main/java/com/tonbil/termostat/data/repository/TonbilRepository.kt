@@ -93,11 +93,37 @@ class TonbilRepository(
         api.setToken(null)
     }
 
-    suspend fun saveServerUrl(url: String) {
-        dataStore.edit { prefs -> prefs[SERVER_URL_KEY] = url }
+    /**
+     * Kaydedilmis eski URL'leri gecerli semaya tasi.
+     * Sunucu artik HTTP'yi 301 ile HTTPS'e atiyor; kayitli "http://<domain>"
+     * degeri login POST'unu kiriyordu (bkz. AppModule HttpRedirect notu).
+     * LAN IP'leri cleartext kalmali — sadece SERVER_URLS'te https olarak
+     * tanimli host'lar yukseltilir.
+     */
+    private fun normalizeServerUrl(url: String): String {
+        val trimmed = url.trim().trimEnd('/')
+        if (!trimmed.startsWith("http://")) return trimmed
+        val host = trimmed.removePrefix("http://").substringBefore('/')
+        return com.tonbil.termostat.di.SERVER_URLS.firstOrNull {
+            it.startsWith("https://") && it.removePrefix("https://").substringBefore('/') == host
+        } ?: trimmed
     }
 
-    suspend fun getServerUrl(): String? = dataStore.data.first()[SERVER_URL_KEY]
+    suspend fun saveServerUrl(url: String) {
+        val normalized = normalizeServerUrl(url)
+        dataStore.edit { prefs -> prefs[SERVER_URL_KEY] = normalized }
+    }
+
+    suspend fun getServerUrl(): String? {
+        val stored = dataStore.data.first()[SERVER_URL_KEY] ?: return null
+        val normalized = normalizeServerUrl(stored)
+        if (normalized != stored) {
+            // Tek seferlik migration: eski http:// kaydini kalici olarak yukselt
+            dataStore.edit { prefs -> prefs[SERVER_URL_KEY] = normalized }
+            Log.d(TAG, "Kayitli sunucu URL'i HTTPS'e tasindi")
+        }
+        return normalized
+    }
 
     suspend fun saveEmail(email: String) {
         dataStore.edit { prefs -> prefs[EMAIL_KEY] = email }

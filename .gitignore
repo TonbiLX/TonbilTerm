@@ -55,3 +55,16 @@ screenshot/take_screenshots.py
 # Personal/temporary
 docs/
 bug-screen/
+
+# graphify ciktisi — uretilmis, yeniden uretilebilir (AST-only, 0 token, ~3 dk).
+# Okunabilir rapor commit'lenir; buyuk veri dosyalari repo'yu sisirmesin.
+graphify-out/graph.json
+graphify-out/graph.html
+graphify-out/graph.svg
+graphify-out/graph.graphml
+graphify-out/cache/
+graphify-out/manifest.json
+graphify-out/cost.json
+
+# Cygwin/Git-Bash crash dump'lari
+bash.exe.stackdump

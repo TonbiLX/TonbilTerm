@@ -10,6 +10,7 @@ import com.tonbil.termostat.data.repository.TonbilRepository
 import com.tonbil.termostat.ui.screen.DashboardViewModel
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.HttpRedirect
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.logging.LogLevel
@@ -25,10 +26,10 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 // Bağlantı noktası — her zaman domain üzerinden
 val SERVER_URLS = listOf(
-    "http://temp.tonbilx.com",     // Domain (LAN + dış erişim)
+    "https://temp.tonbilx.com",    // Domain (LAN + dış erişim) — nginx HTTP'yi 301 ile HTTPS'e atiyor
 )
 
-const val DEFAULT_BASE_URL = "http://temp.tonbilx.com"
+const val DEFAULT_BASE_URL = "https://temp.tonbilx.com"
 
 fun baseUrlToWsUrl(baseUrl: String): String {
     return baseUrl
@@ -55,6 +56,12 @@ val appModule = module {
                 level = LogLevel.NONE
             }
             install(WebSockets)
+            // Varsayilan olarak Ktor 301/302'yi SADECE GET/HEAD icin izler; POST/PUT
+            // redirect edilmeden HTML govdeyi doner ve NoTransformationFoundException
+            // atar. Sunucu HTTP->HTTPS 301 verdiginde login POST'u bu yuzden patliyordu.
+            install(HttpRedirect) {
+                checkHttpMethod = false
+            }
             install(HttpTimeout) {
                 connectTimeoutMillis = 8_000
                 requestTimeoutMillis = 15_000
