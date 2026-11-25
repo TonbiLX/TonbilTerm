@@ -1,37 +1,21 @@
 # Kaldığımız yer — TermostatOtonom
 
-_Son güncelleme: 2026-11-25 · host EMRE_
+_Son güncelleme: 2026-11-25 22:20 · host EMRE_
 
-- **Durum:** Sistem çalışıyor; S1 kritik açık kapatıldı, `/api/mcp` canlı (YAPO bağlı, robot deploy'u bekliyor). **Pi5 SD kartı arızalı ve salt-okunur**
-  (OS taşınmamış; docker-data USB'de) — reboot'ta açılmayabilir.
-- **Son aktivite:** 2026-11-25 — denetim, hotfix, MCP, sensör kayıt döngüsü, TZ. Ayrıntı `gunluk/2026-11-25.md`.
-- **Sıradaki adım:** (1) Pi5 OS'unu USB diske taşı (yeni SD/SSD + n3/sd-kurtarma yedekleri). (2) S2/S3/S4/S7. (3) Enerji runtime=0 ve termal analiz hatası.
-  (4) Değişiklikleri commit et (+ eski `git add --renormalize .` işi).
-- **Açık konular:** S2 provisioning anahtarı · S3 sahte telemetri · S4 OTA şifresiz · S7 varsayılan DB şifreleri · S6/S8/S10/S11/S12 · Android APK cihaz testi (08-22'den).
-
----
-
-## Önceki (2026-08-22)
-
-- **Durum:** Android login bugu (HTTPS/301) kod tarafında çözüldü ve build PASS; gerçek cihaz
-  doğrulaması bekliyor. Nextcloud'un sildiği 140 dosya geri yüklendi, git/Nextcloud çatışması
-  `.gitattributes` ile kalıcı olarak kapatıldı. Proje yapısı knowledge graph'ı üretildi.
-- **Son aktivite:** 2026-08-22 — `AppModule.kt` + `TonbilRepository.kt` + `network_security_config.xml`
-  düzeltmesi, `output/TonbilTerm-debug-httpsfix.apk` build'i, `.kayit/` sistemi kuruldu,
-  `graphify-out/` grafiği (1630 düğüm/3263 kenar).
-- **Sıradaki adım:** APK'yı cihaza kur → login'i dene. API alanı `email` (ekranda `admin` yazılmıştı).
-  Sonra `git add --renormalize .` + commit.
-- **Açık konular:**
-  1. APK gerçek cihazda test EDİLMEDİ — asıl doğrulama bu
-  2. `git add --renormalize .` bekliyor (~49 dosya; CRLF'li `firmware/flash-scripts/*.sh` bug'ını kapatır)
-  3. `TonbilOdaTermostat/.git` BOZUK (HEAD/config/index yok) — onarılmadı
-  4. Push edilmemiş commit'ler
-  5. `screenshot/app/` içinde ilgisiz 2 dosya (`.xls`, `.torrent`)
-- **Git:** 2 commit önde (push bekliyor) · bu oturumun değişiklikleri commit'lenecek · origin'den geride değil
-- **Pencere:** ⚠ Android login kırıktı → kod düzeltildi, build PASS, **cihaz testi bekliyor**
+- **Durum:** Sistem çalışıyor ve sertleştirildi: S1/S2/S3/S5/S8/S10(kısmi)/S13/S14 canlıda; `device_default` ortak MQTT hesabı kaldırıldı, 4 istemci kendi
+  kimliğiyle. `/api/mcp` canlı, YAPO (0.8.20.0) sesle kullanıyor. **⚠ Pi5 SD kartı arızalı + salt-okunur; OS USB'ye TAŞINMAMIŞ** (yalnız docker-data USB'de).
+- **Son aktivite:** 2026-11-25 (EMRE) — denetim → hotfix → MCP → güvenlik paketi → cihaz kimlik geçişi. Ayrıntı `gunluk/2026-11-25.md`, künye `fixler/2026-11-25-guvenlik-ve-saglik.md`.
+- **Sıradaki adım:**
+  1. **SEN:** Pi5 OS'unu USB diske taşıma kararı/zamanı (yeni SD ya da USB boot; yedekler `/srv/.../n3-sd-backup-20261125` + `sd-kurtarma-20261125` EKSİK: /home yarım).
+  2. Taşıma sonrası: S7 (Postgres + Influx şifre/token döndür, Influx salt-okunur token), S6 (mosquitto entrypoint reload izleyici), S11/S12 (nginx real_ip, CSP/HSTS), S15 (volume izinleri).
+  3. **SEN:** S4 — combo/relay firmware'e OTA şifresi; kombi kartına OTA yüklemesine onay (evde biri varken).
+  4. Enerji `runtime_minutes` hep 0 ve `termal_analiz` boş → düzelt (YAPO enerji sorularında yanlış konuşur).
+  5. pytest kapısı: S1/S2/S3/ACL/izin için repo içi test (şu an KİLİT YOK).
+  6. **SEN:** dal `guvenlik-mcp-2026-11` → main birleştirme + push kararı. Eski iş: `git add --renormalize .` (CRLF), Android APK cihaz testi.
+- **Açık konular:** S4 · S7 · S6 · S11/S12 · S15 · S16 (MQTT TLS, AP portal şifresi) · S10 kalanı (token 30 gün, refresh yok, secure=False — Android bağımlı) · Salon ağırlığı 0 bilinçli mi?
+- **Git:** dal `guvenlik-mcp-2026-11`, upstream yok — `main`'den 6 commit + origin'den 9 önde (push yok). Çalışma ağacında yalnız eski CRLF gürültüsü (firmware/, panel/) + `screenshot/` ilgisiz dosyalar.
+- **Pencere:** temiz — 22:00 doğrulandı: public register 403, `/api/auth/me` 401, 4 MQTT istemcisi kendi kimliğiyle 0 red, ısıtma döngüsü karar veriyor (`relay_now=True`), canlı `app/` == repo (31 dosya), MCP 21/21 + güvenlik 18/18 sandbox.
 
 ## Detay nerede
-- Bu oturumun tam kaydı: `.kayit/gunluk/2026-08-22.md`
-- Login fix künyesi: `.kayit/fixler/2026-08-22-android-login-https.md`
-- Nextcloud/git dersi: `.kayit/dersler/2026-08-nextcloud-git-catismasi.md`
-- Proje grafiği: `graphify-out/GRAPH_REPORT.md` (+ `graph.json`, `graph.html`)
+- `gunluk/2026-11-25.md` (Oturum 1 + 2) · `fixler/2026-11-25-guvenlik-ve-saglik.md` · `dersler/2026-11-canli-deploy-sapmasi.md` · `docs/RUNBOOK.md` §10 (deploy, pencere, HUP, MCP anahtar)
+- Önceki durum (2026-08-22): `gunluk/2026-08-22.md`
