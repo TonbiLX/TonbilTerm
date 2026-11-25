@@ -12,6 +12,7 @@ from app.config import settings
 from app.models.database import init_db, close_db, async_session
 from app.models.fcm import FCMToken  # noqa: F401 — Base.metadata icin import
 from app.models.notification_prefs import NotificationPreferences  # noqa: F401
+from app import mcp_server  # noqa: E402 — McpApiKey modeli init_db'den once kayitli olmali
 from app.mqtt.subscriber import MQTTService
 from app.routers import auth, config, devices, energy, notifications, provisioning, rooms, sensors, weather
 from app.services.heating import heating_service
@@ -191,6 +192,7 @@ app.include_router(config.router, prefix="/api/config", tags=["config"])
 app.include_router(provisioning.router, prefix="/api/provisioning", tags=["provisioning"])
 app.include_router(energy.router, prefix="/api/energy", tags=["energy"])
 app.include_router(notifications.router, prefix="/api/notifications", tags=["notifications"])
+app.include_router(mcp_server.router, prefix="/api/mcp", tags=["mcp"])
 
 
 # --- Health Check ---
@@ -210,8 +212,8 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=4001, reason="Token gerekli")
         return
     try:
-        from app.routers.auth import verify_token
-        verify_token(token)
+        from app.routers.auth import verify_user_token
+        verify_user_token(token)
     except Exception:
         await websocket.close(code=4001, reason="Gecersiz token")
         return
