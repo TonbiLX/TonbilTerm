@@ -262,6 +262,17 @@ cd ~/TermostatOtonom/server && docker compose up -d --no-build --no-deps --force
 Geri dönüş: `docker image tag server-api:onceki server-api:latest` + aynı `compose up`. Container'a `docker cp` ile YAMA YAPMA
 (recreate'te kaybolur — 25.11'de 20 dk kesinti).
 
+**Yeni cihaz ekleme (25.11'den beri kayıt KAPALI):** cihaz `POST /api/provisioning/register` çağırınca `403 PROVISIONING_CLOSED` alır
+ve ortak hesap artık olmadığı için MQTT'ye de bağlanamaz. Kurulumdan hemen önce admin olarak pencere aç (1–30 dk):
+```bash
+# panelde admin oturumu açıkken tarayıcı konsolundan ya da curl + admin çerezi ile:
+curl -X POST https://temp.tonbilx.com/api/provisioning/window -H 'Content-Type: application/json'      -b 'tonbil_token=<admin-cerez>' -d '{"minutes":10}'
+# acil (sunucuda): docker exec tonbil-redis redis-cli SET provisioning:window ops EX 600
+```
+Cihaz kayıt olduktan sonra mosquitto yeni şifreyi kendisi YÜKLEMEZ (S6): `docker kill --signal=HUP tonbil-mosquitto`.
+Mevcut cihaz şifresini sıfırlamak için: `DELETE /api/provisioning/devices/<id>` (admin), ardından pencere + HUP. Combo 5 dk, sensör 30 sn'de bir yeniden dener.
+**`device_default` ortak hesabı 25.11'de broker'dan KALDIRILDI** — firmware'deki sabit yedek kimlik artık işe yaramaz (bilerek).
+
 **MCP (`POST /api/mcp`, YAPO robotu):** anahtar oluştur/döndür `docker exec tonbil-api python -m app.mcp_server anahtar-olustur yapo`
 (anahtar bir kez yazdırılır → robot `.env` `ROBOT_TERMOSTAT_MCP_ANAHTAR`), iptal `... anahtar-iptal yapo` (restart gerekmez).
 MCP ile yapılan değişiklikler: `audit_log` `action LIKE 'mcp.%'`.
