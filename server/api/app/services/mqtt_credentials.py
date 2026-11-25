@@ -37,10 +37,17 @@ MOSQUITTO_SALT_LENGTH = 12
 MOSQUITTO_KEY_LENGTH = 64
 
 
+# passwd/acl dosyalarini API (uid tonbil) yazar, mosquitto (uid 1883) OKUR.
+# 0600 ile yazilinca mosquitto bir sonraki reload/restart'ta "Unable to open pwfile"
+# verip TUM istemcileri reddediyordu (2026-11-25 canlida yasandi). Icerik PBKDF2
+# hash'leri; volume yalniz bu iki container'da. Daha dar izin icin ortak GID gerekir (S15).
+BROKER_FILE_MODE = 0o644
+
+
 # ---------------------------------------------------------------------------
 # Atomic file I/O helpers
 # ---------------------------------------------------------------------------
-def _atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
+def _atomic_write_text(path: Path, content: str, mode: int = BROKER_FILE_MODE) -> None:
     """Atomically write text to a file.
 
     Guarantees that the target file contains either the OLD content or the
@@ -93,7 +100,7 @@ def _atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
         raise
 
 
-def _atomic_append_text(path: Path, content: str, mode: int = 0o600) -> None:
+def _atomic_append_text(path: Path, content: str, mode: int = BROKER_FILE_MODE) -> None:
     """Atomically append text to a file (read-modify-write).
 
     A naive `open(path, "a")` is NOT atomic — a partial write can leave the
@@ -113,7 +120,7 @@ def _snapshot_text(path: Path) -> str | None:
     return path.read_text(encoding="utf-8")
 
 
-def _restore_snapshot(path: Path, snapshot: str | None, mode: int = 0o600) -> None:
+def _restore_snapshot(path: Path, snapshot: str | None, mode: int = BROKER_FILE_MODE) -> None:
     """Restore a file from a snapshot taken with _snapshot_text()."""
     if snapshot is None:
         # File didn't exist before — remove if we created one
@@ -238,7 +245,7 @@ def remove_from_mosquitto(username: str) -> bool:
             logger.warning("User not found in passwd file: %s", username)
             return False
 
-        _atomic_write_text(passwd_path, "\n".join(filtered) + "\n", mode=0o600)
+        _atomic_write_text(passwd_path, "\n".join(filtered) + "\n", mode=BROKER_FILE_MODE)
         logger.info("MQTT credential removed from passwd file: %s", username)
 
         _remove_acl_entry(username)
@@ -271,7 +278,7 @@ topic read tonbil/system/time
                 logger.info("ACL entry already exists for: %s", username)
                 return True
 
-        _atomic_append_text(acl_path, acl_block, mode=0o600)
+        _atomic_append_text(acl_path, acl_block, mode=BROKER_FILE_MODE)
         logger.info("ACL entry added for: %s (%s)", username, device_id)
         return True
     except Exception as e:
@@ -296,8 +303,8 @@ def snapshot_passwd_and_acl() -> dict:
 
 def restore_passwd_and_acl(snapshot: dict) -> None:
     """Restore passwd and ACL from a snapshot taken before a failed op."""
-    _restore_snapshot(Path(MQTT_PASSWD_FILE), snapshot.get("passwd"), mode=0o600)
-    _restore_snapshot(Path(MQTT_ACL_FILE), snapshot.get("acl"), mode=0o600)
+    _restore_snapshot(Path(MQTT_PASSWD_FILE), snapshot.get("passwd"), mode=BROKER_FILE_MODE)
+    _restore_snapshot(Path(MQTT_ACL_FILE), snapshot.get("acl"), mode=BROKER_FILE_MODE)
     _signal_mosquitto_reload()
     logger.warning("MQTT passwd/ACL rolled back from snapshot")
 
@@ -322,7 +329,7 @@ def _write_passwd_entry(passwd_path: Path, username: str, password: str) -> None
     hashed = _mosquitto_hash_password(password)
     lines.append(f"{username}:{hashed}")
 
-    _atomic_write_text(passwd_path, "\n".join(lines) + "\n", mode=0o600)
+    _atomic_write_text(passwd_path, "\n".join(lines) + "\n", mode=BROKER_FILE_MODE)
     logger.info("Wrote hashed passwd entry for: %s", username)
 
 
@@ -354,7 +361,7 @@ def _remove_acl_entry(username: str) -> None:
 
             filtered.append(line)
 
-        _atomic_write_text(acl_path, "\n".join(filtered) + "\n", mode=0o600)
+        _atomic_write_text(acl_path, "\n".join(filtered) + "\n", mode=BROKER_FILE_MODE)
         logger.info("ACL entry removed for: %s", username)
     except Exception as e:
         logger.error("Failed to remove ACL entry: %s", e)

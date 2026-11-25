@@ -29,7 +29,7 @@ services:
     networks:
       - tonbil-net
     healthcheck:
-      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 1883 -u $$MQTT_HEALTH_USER -P $$MQTT_HEALTH_PASS -t '$$SYS/broker/uptime' -C 1 -W 3 || exit 1"]
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 1883 -u $$MQTT_HEALTH_USER -P $$MQTT_HEALTH_PASS -i tonbil-hc-$$$$ -t '$$SYS/broker/uptime' -C 1 -W 3 -q 0 || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -121,6 +121,8 @@ services:
     container_name: tonbil-api
     restart: unless-stopped
     environment:
+      # Saat dilimi: takvim/enerji gunleri TR saatine gore (naive datetime.now())
+      TZ: Europe/Istanbul
       # PostgreSQL
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tonbil}:${POSTGRES_PASSWORD:-tonbil_secret_2024}@postgres:5432/${POSTGRES_DB:-tonbil}
       # InfluxDB
@@ -172,6 +174,8 @@ services:
       retries: 3
       start_period: 20s
     logging: *default-logging
+    labels:
+      com.centurylinklabs.watchtower.enable: 'false'
 
   # ---------------------------------------------------------------------------
   # Nginx - Reverse proxy + SPA serving

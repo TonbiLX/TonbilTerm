@@ -41,7 +41,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.database import AuditLog, Device, User, get_session
 from app.models.schemas import ApiResponse
-from app.routers.auth import get_current_user
+from app.routers.auth import get_current_user, require_admin
 from app.services.mqtt_credentials import (
     add_acl_entry,
     add_to_mosquitto,
@@ -308,7 +308,7 @@ async def register_device(
                 {
                     "mqtt_username": mqtt_username,
                     "password_hash": password_hash,
-                    "device_token": device_token[:50],  # store prefix for identification
+                    "device_token": token_hash,  # SHA-256: benzersiz (JWT prefix'i ayni tip cihazlarda cakisiyordu)
                     "now": now,
                     "device_id": device_id,
                 },
@@ -337,7 +337,7 @@ async def register_device(
                 {
                     "mqtt_username": mqtt_username,
                     "password_hash": password_hash,
-                    "device_token": device_token[:50],
+                    "device_token": token_hash,
                     "now": now,
                     "device_id": device_id,
                 },
@@ -483,7 +483,7 @@ async def list_provisioned_devices(
 async def delete_provisioned_device(
     device_id: str,
     session: AsyncSession = Depends(get_session),
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_admin),
 ):
     """Remove a device's MQTT credentials and DB entry.
 
@@ -556,7 +556,7 @@ async def delete_provisioned_device(
 async def regenerate_credentials(
     device_id: str,
     session: AsyncSession = Depends(get_session),
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_admin),
 ):
     """Generate new MQTT password for an existing device.
 
@@ -624,7 +624,7 @@ async def regenerate_credentials(
             {
                 "mqtt_username": mqtt_username,
                 "password_hash": password_hash,
-                "device_token": device_token[:50],
+                "device_token": token_hash,
                 "now": now,
                 "device_id": device_id,
             },
