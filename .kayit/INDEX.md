@@ -6,6 +6,7 @@ Tek giriş kapısı. Detay kategorilerde yaşar; burada yalnız işaretler durur
 - [durum/KALDIGIMIZ-YER.md](durum/KALDIGIMIZ-YER.md) — güncel konum, sıradaki adım, açık konular
 
 ## Günlük
+- [gunluk/2026-11-25.md](gunluk/2026-11-25.md) — sağlık+güvenlik denetimi · S1 hotfix · `/api/mcp` (YAPO) · **Pi5 SD salt-okunur** · 2 kısa kesinti dersi
 - [gunluk/2026-08-22.md](gunluk/2026-08-22.md) — Android login HTTPS fix · Nextcloud/git kurtarma (140 dosya) · proje grafiği
 
 ## Fixler

@@ -236,6 +236,36 @@ Hâlâ bağlanmıyorsa:
 
 ---
 
+## 10. 2026-11-25 eklemeleri: SD salt-okunur, deploy, MCP
+
+**Erişim:** `ssh tonbil-jump` (= 192.168.1.9, `~/.ssh/paperclip_pi`). Yukarıdaki `ssh -p 2323 admin@...` anahtarsız reddedilir.
+
+**SD kart durumu:** `findmnt /` çıktısında `emergency_ro` varsa kök FS salt-okunur (25.11'den beri). `/home`, `/etc` yazılamaz; Docker verisi
+USB'de (`/srv/dev-disk-by-uuid-581936e4-.../docker-data`) güvende. Reboot riskli. SD'yi uzun okuyan iş (rsync /home) sshd'yi kilitleyebilir.
+
+**Belirti: tüm MQTT istemcileri "not authorised" + mosquitto logunda `Unable to open pwfile`** → passwd/acl izni (API 0600 yazmıştı, 25.11 düzeltildi):
+```bash
+V=$(docker volume inspect server_mqtt-dynamic -f '{{.Mountpoint}}')
+sudo chmod 0644 $V/passwd $V/acl && docker kill --signal=HUP tonbil-mosquitto
+```
+
+**API deploy (SD salt-okunurken):**
+```bash
+S=/srv/dev-disk-by-uuid-581936e4-b2d8-4308-b2dc-0bc8b123961a/tonbil-build
+export DOCKER_CONFIG=$S/dockercfg                     # buildx ~/.docker'a yazamaz
+# repo server/api/app -> $S/<ad>/app ; Dockerfile: FROM server-api:pre-s1fix, ENV TZ, COPY app /app/app
+cd $S/<ad> && docker build -t server-api:yeni .
+docker run --rm --entrypoint python server-api:yeni -c 'import app.main'   # import testi ŞART
+docker image tag server-api:latest server-api:onceki && docker image tag server-api:yeni server-api:latest
+cd ~/TermostatOtonom/server && docker compose up -d --no-build --no-deps --force-recreate api
+```
+Geri dönüş: `docker image tag server-api:onceki server-api:latest` + aynı `compose up`. Container'a `docker cp` ile YAMA YAPMA
+(recreate'te kaybolur — 25.11'de 20 dk kesinti).
+
+**MCP (`POST /api/mcp`, YAPO robotu):** anahtar oluştur/döndür `docker exec tonbil-api python -m app.mcp_server anahtar-olustur yapo`
+(anahtar bir kez yazdırılır → robot `.env` `ROBOT_TERMOSTAT_MCP_ANAHTAR`), iptal `... anahtar-iptal yapo` (restart gerekmez).
+MCP ile yapılan değişiklikler: `audit_log` `action LIKE 'mcp.%'`.
+
 ## 9. İletişim / Eskalasyon
 
 Sistemde anormal davranış: önce bu dokümanı baştan oku. 5 dakikada düzelmiyorsa kombi sigortasını kapat ve mesai sonrası bekle.

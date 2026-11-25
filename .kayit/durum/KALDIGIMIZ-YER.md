@@ -1,6 +1,17 @@
 # Kaldığımız yer — TermostatOtonom
 
-_Son güncelleme: 2026-08-22 · host EMRE_
+_Son güncelleme: 2026-11-25 · host EMRE_
+
+- **Durum:** Sistem çalışıyor; S1 kritik açık kapatıldı, `/api/mcp` canlı (YAPO bağlı, robot deploy'u bekliyor). **Pi5 SD kartı arızalı ve salt-okunur**
+  (OS taşınmamış; docker-data USB'de) — reboot'ta açılmayabilir.
+- **Son aktivite:** 2026-11-25 — denetim, hotfix, MCP, sensör kayıt döngüsü, TZ. Ayrıntı `gunluk/2026-11-25.md`.
+- **Sıradaki adım:** (1) Pi5 OS'unu USB diske taşı (yeni SD/SSD + n3/sd-kurtarma yedekleri). (2) S2/S3/S4/S7. (3) Enerji runtime=0 ve termal analiz hatası.
+  (4) Değişiklikleri commit et (+ eski `git add --renormalize .` işi).
+- **Açık konular:** S2 provisioning anahtarı · S3 sahte telemetri · S4 OTA şifresiz · S7 varsayılan DB şifreleri · S6/S8/S10/S11/S12 · Android APK cihaz testi (08-22'den).
+
+---
+
+## Önceki (2026-08-22)
 
 - **Durum:** Android login bugu (HTTPS/301) kod tarafında çözüldü ve build PASS; gerçek cihaz
   doğrulaması bekliyor. Nextcloud'un sildiği 140 dosya geri yüklendi, git/Nextcloud çatışması
