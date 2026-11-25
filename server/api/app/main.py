@@ -212,8 +212,9 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=4001, reason="Token gerekli")
         return
     try:
-        from app.routers.auth import verify_user_token
-        verify_user_token(token)
+        from app.routers.auth import is_token_revoked, verify_user_payload
+        if await is_token_revoked(websocket, verify_user_payload(token)):
+            raise ValueError("revoked")
     except Exception:
         await websocket.close(code=4001, reason="Gecersiz token")
         return

@@ -333,6 +333,30 @@ def _write_passwd_entry(passwd_path: Path, username: str, password: str) -> None
     logger.info("Wrote hashed passwd entry for: %s", username)
 
 
+def _strip_acl_block(lines: list[str], username: str) -> list[str]:
+    """`user <username>` satirini, ardindaki `topic` satirlarini ve hemen ustundeki
+    `# --- Device: ...` basligini cikar. Diger kullanicilarin bloklarina DOKUNMAZ.
+
+    (Onceki surum herhangi bir '(auto-provisioned)' basligini gorunce o blogun basligini
+    siliyor, hedef kullanicinin blogunu ise birakiyordu: iptal edilen cihazin ACL'i kaliyordu.)
+    """
+    out: list[str] = []
+    skipping = False
+    for line in lines:
+        st = line.strip()
+        if st == f"user {username}":
+            skipping = True
+            if out and out[-1].strip().startswith("# --- Device:"):
+                out.pop()
+            continue
+        if skipping:
+            if st.startswith("topic "):
+                continue
+            skipping = False
+        out.append(line)
+    return out
+
+
 def _remove_acl_entry(username: str) -> None:
     """Remove ACL block for a specific user from the ACL file (atomic)."""
     acl_path = Path(MQTT_ACL_FILE)
@@ -341,26 +365,9 @@ def _remove_acl_entry(username: str) -> None:
 
     try:
         lines = acl_path.read_text(encoding="utf-8").splitlines()
-        filtered = []
-        skip_block = False
-
-        for line in lines:
-            if line.strip().startswith("# --- Device:") and "(auto-provisioned)" in line:
-                skip_block = True
-                continue
-
-            if skip_block:
-                if line.strip().startswith(f"user {username}"):
-                    continue
-                if line.strip().startswith("topic "):
-                    continue
-                if line.strip() == "":
-                    skip_block = False
-                    continue
-                skip_block = False
-
-            filtered.append(line)
-
+        filtered = _strip_acl_block(lines, username)
+        if filtered == lines:
+            return
         _atomic_write_text(acl_path, "\n".join(filtered) + "\n", mode=BROKER_FILE_MODE)
         logger.info("ACL entry removed for: %s", username)
     except Exception as e:

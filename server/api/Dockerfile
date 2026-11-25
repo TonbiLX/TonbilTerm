@@ -44,4 +44,6 @@ EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=5s --retries=3 --start-period=20s \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+# Tek worker (S8): MQTT abonesi + periyodik isitma dongusu + boost/rate-limit durumu suerec ici.
+# 2 worker ayni MQTT client_id ile birbirini dusuruyor ve isitma kararini cift veriyordu.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

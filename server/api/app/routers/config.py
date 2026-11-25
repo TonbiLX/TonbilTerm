@@ -162,10 +162,10 @@ async def update_heating_config(
                         "target": config.target_temp,
                         "hysteresis": config.hysteresis,
                     })
-        except ConnectionError as e:
+        except ConnectionError:
             raise HTTPException(
                 status_code=503,
-                detail=f"MQTT servisi hazir degil, birkac saniye bekleyip tekrar deneyin: {e}",
+                detail="MQTT servisi hazir degil, birkac saniye bekleyip tekrar deneyin",
             )
 
     # WebSocket broadcast ONCE yap — UI anlık güncellenir, InfluxDB beklenmez

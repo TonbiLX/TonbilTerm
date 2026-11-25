@@ -18,6 +18,10 @@ from app.websocket.manager import ws_manager
 
 logger = logging.getLogger("tonbil.heating")
 
+# Kombi kararina alinacak ic sicaklik araligi (S3: sahte/arizali -50 / 99 degerleri kombiyi surmesin)
+PLAUSIBLE_MIN_C = 0.0
+PLAUSIBLE_MAX_C = 45.0
+
 
 class HeatingService:
     """Merkezi isitma kontrol servisi.
@@ -230,15 +234,21 @@ class HeatingService:
             temps: list[float] = []
             weights: list[float] = []
             for device in devices:
-                if device.device_id in self._temps:
-                    temp = self._temps[device.device_id]
-                    weight = 1.0
-                    if device.room_id and device.room_id in rooms:
-                        weight = rooms[device.room_id].weight
-                    temps.append(temp)
-                    weights.append(weight)
+                if device.device_id not in self._temps:
+                    continue
+                # S3: yalniz ODAYA ATANMIS cihazlar karara girer. Atanmamis (telemetriden otomatik
+                # olusan / sahte) cihaz eskiden agirlik 1.0 ile kombiyi surebiliyordu.
+                if not device.room_id or device.room_id not in rooms:
+                    continue
+                temp = self._temps[device.device_id]
+                if not (PLAUSIBLE_MIN_C <= temp <= PLAUSIBLE_MAX_C):
+                    logger.warning("Mantiksiz sicaklik karara alinmadi: %s=%.1f", device.device_id, temp)
+                    continue
+                temps.append(temp)
+                weights.append(rooms[device.room_id].weight)
 
-            if not temps:
+            if not temps or sum(weights) <= 0:
+                logger.debug("Karar icin agirlikli sensor yok (temps=%s)", temps)
                 return
 
             # MQTT servisinden gerçek relay state'i senkronize et

@@ -1,6 +1,8 @@
 """Kimlik dogrulama endpoint'leri - JWT tabanli."""
 
 import logging
+import secrets
+import time
 from datetime import datetime, timedelta, timezone
 
 import bcrypt as _bcrypt
@@ -40,8 +42,54 @@ def create_token(user_id: int, email: str) -> str:
         "sub": str(user_id),
         "email": email,
         "exp": expire,
+        "jti": secrets.token_urlsafe(16),   # logout'ta sunucu tarafli iptal icin
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+
+
+# --- Sunucu tarafli oturum iptali + hesap kilidi (Redis) ---
+_REVOKED_PREFIX = "auth:revoked:"
+_FAIL_PREFIX = "auth:fail:"
+LOGIN_MAX_FAILS = 10          # bu kadar basarisiz denemeden sonra
+LOGIN_LOCK_SECONDS = 15 * 60  # hesap bu sure kilitli
+MIN_PASSWORD_LEN = 10
+# Kullanici yokken de ayni maliyette bcrypt calissin (zamanlama ile kullanici kesfi onlenir)
+_DUMMY_HASH = _bcrypt.hashpw(b"timing-equalizer", _bcrypt.gensalt()).decode("utf-8")
+
+
+def _redis(request) -> object | None:
+    app = getattr(request, "app", None)
+    return getattr(getattr(app, "state", None), "redis", None)
+
+
+async def is_token_revoked(request, payload: dict) -> bool:
+    """Logout ile iptal edilmis mi? Redis yoksa False (oturum acik kalir; log'lanir)."""
+    jti = payload.get("jti")
+    redis = _redis(request)
+    if not jti or redis is None:
+        return False
+    try:
+        return bool(await redis.exists(_REVOKED_PREFIX + jti))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Token iptal kontrolu yapilamadi (redis): %s", e)
+        return False
+
+
+async def revoke_token(request, token: str) -> None:
+    try:
+        payload = verify_token(token)
+    except HTTPException:
+        return
+    jti, exp = payload.get("jti"), payload.get("exp")
+    redis = _redis(request)
+    if not jti or not exp or redis is None:
+        return
+    ttl = int(exp - time.time())
+    if ttl > 0:
+        try:
+            await redis.set(_REVOKED_PREFIX + jti, "1", ex=ttl)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Token iptal edilemedi (redis): %s", e)
 
 
 def verify_token(token: str) -> dict:
@@ -55,7 +103,7 @@ def verify_token(token: str) -> dict:
         raise HTTPException(status_code=401, detail="Gecersiz veya suresi dolmus token")
 
 
-def verify_user_token(token: str) -> int:
+def verify_user_payload(token: str) -> dict:
     """Kullanici oturum token'ini dogrula, user_id dondur.
 
     Ayni secret ile imzalanan cihaz (scope=device) ve MCP (scope=mcp) token'lari
@@ -71,7 +119,12 @@ def verify_user_token(token: str) -> int:
         or str(int(sub)) != sub
     ):
         raise HTTPException(status_code=401, detail="Gecersiz veya suresi dolmus token")
-    return int(sub)
+    return payload
+
+
+def verify_user_token(token: str) -> int:
+    """verify_user_payload + user_id (iptal kontrolu ICERMEZ; async yolda is_token_revoked da cagir)."""
+    return int(verify_user_payload(token)["sub"])
 
 
 async def get_current_user(
@@ -83,7 +136,10 @@ async def get_current_user(
     if not token:
         raise HTTPException(status_code=401, detail="Giris yapmaniz gerekiyor")
 
-    user_id = verify_user_token(token)
+    payload = verify_user_payload(token)
+    if await is_token_revoked(request, payload):
+        raise HTTPException(status_code=401, detail="Oturum kapatilmis, tekrar giris yapin")
+    user_id = int(payload["sub"])
 
     result = await session.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
@@ -109,11 +165,40 @@ async def login(
     session: AsyncSession = Depends(get_session),
 ):
     """Kullanici girisi - JWT cookie dondurur."""
+    redis = _redis(request)
+    fail_key = _FAIL_PREFIX + body.email.strip().lower()
+    if redis is not None:
+        try:
+            fails = int(await redis.get(fail_key) or 0)
+        except Exception:  # noqa: BLE001 — kilit yardimci; redis yoksa giris engellenmez
+            fails = 0
+        if fails >= LOGIN_MAX_FAILS:
+            raise HTTPException(
+                status_code=429,
+                detail="Cok fazla basarisiz deneme. 15 dakika sonra tekrar deneyin.",
+            )
+
     result = await session.execute(select(User).where(User.email == body.email))
     user = result.scalar_one_or_none()
 
-    if not user or not verify_password(body.password, user.password_hash):
+    ok = verify_password(body.password, user.password_hash if user else _DUMMY_HASH)
+    if not user or not ok:
+        if redis is not None:
+            try:
+                n = await redis.incr(fail_key)
+                if n == 1:
+                    await redis.expire(fail_key, LOGIN_LOCK_SECONDS)
+                if n == LOGIN_MAX_FAILS:
+                    logger.warning("Hesap gecici kilitlendi (basarisiz giris): %s", body.email)
+            except Exception:  # noqa: BLE001
+                pass
         raise HTTPException(status_code=401, detail="Gecersiz email veya sifre")
+
+    if redis is not None:
+        try:
+            await redis.delete(fail_key)
+        except Exception:  # noqa: BLE001
+            pass
 
     if not user.is_active:
         raise HTTPException(status_code=403, detail="Hesap deaktif edilmis")
@@ -142,8 +227,11 @@ async def login(
 
 
 @router.post("/logout")
-async def logout(response: Response):
-    """Oturumu kapat - cookie sil."""
+async def logout(request: Request, response: Response):
+    """Oturumu kapat - token'i sunucu tarafinda iptal et + cookie sil."""
+    token = request.cookies.get(COOKIE_NAME)
+    if token:
+        await revoke_token(request, token)
     response.delete_cookie(COOKIE_NAME)
     return ApiResponse(success=True, data={"message": "Cikis yapildi"})
 
@@ -162,8 +250,8 @@ async def change_password(
     if not old_password or not new_password:
         raise HTTPException(status_code=400, detail="Eski ve yeni sifre gerekli")
 
-    if len(new_password) < 6:
-        raise HTTPException(status_code=400, detail="Yeni sifre en az 6 karakter olmali")
+    if len(new_password) < MIN_PASSWORD_LEN:
+        raise HTTPException(status_code=400, detail=f"Yeni sifre en az {MIN_PASSWORD_LEN} karakter olmali")
 
     if not verify_password(old_password, user.password_hash):
         raise HTTPException(status_code=401, detail="Mevcut sifre hatali")

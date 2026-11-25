@@ -196,7 +196,8 @@ async def send_command(
     try:
         mqtt_service.publish_command(device_id, body.command, body.payload)
     except Exception as e:
-        raise HTTPException(status_code=503, detail=f"Komut gonderilemedi: {e}")
+        logger.error("Komut gonderilemedi: device=%s cmd=%s: %s", device_id, body.command, e)
+        raise HTTPException(status_code=503, detail="Komut gonderilemedi, tekrar deneyin")
 
     # Audit log
     session.add(AuditLog(

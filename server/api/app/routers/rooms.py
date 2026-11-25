@@ -46,10 +46,12 @@ async def _get_room_latest_data(room_id: int, device_ids: list[str]) -> dict:
         return {"current_temp": None, "current_humidity": None}
 
     try:
-        # Validate device IDs before interpolating into Flux query
-        for did in device_ids:
-            if not _DEVICE_ID_RE.match(did):
-                logger.warning("Gecersiz device_id format (room %d): %s", room_id, did)
+        # Validate device IDs before interpolating into Flux query (bozuk tek id tum odayi bos birakmasin)
+        bad = [d for d in device_ids if not _DEVICE_ID_RE.match(d or "")]
+        if bad:
+            logger.warning("Gecersiz device_id format (room %d): %s", room_id, bad[:3])
+            device_ids = [d for d in device_ids if d not in bad]
+            if not device_ids:
                 return {"current_temp": None, "current_humidity": None}
         # Device ID filter olustur
         device_filter = " or ".join(

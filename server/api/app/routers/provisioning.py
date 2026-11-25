@@ -5,7 +5,8 @@ management. ESP32 devices call POST /register on first boot to
 obtain MQTT credentials stored in NVS.
 
 Security model:
-- First-time registration is open (any ESP32 can register)
+- Registration is CLOSED by default: admin opens a timed window (POST /window)
+  or the device sends X-Provision-Key == PROVISIONING_SECRET (env)
 - Admin endpoints require JWT authentication
 - MQTT passwords are SHA-256 hashed in PostgreSQL (record-only;
   device authenticates via plain credentials at MQTT broker)
@@ -25,6 +26,7 @@ NOTE on hash choice: We use SHA-256 here, NOT bcrypt. Reasons:
 """
 
 import hashlib
+import hmac
 import logging
 import os
 import re
@@ -68,7 +70,11 @@ def _hash_secret(secret: str) -> str:
 # Rate limiting: IP bazli kayit denemesi takibi
 _register_attempts: dict[str, list[float]] = defaultdict(list)
 REGISTER_RATE_LIMIT = 3  # Dakikada max kayit denemesi
-PROVISIONING_SECRET = os.getenv("PROVISIONING_SECRET", "tonbil-provision-2024")
+# Kayit varsayilan KAPALI (S2). Acilir: (a) admin penceresi (POST /window, Redis TTL) ya da
+# (b) X-Provision-Key == PROVISIONING_SECRET (env; bos/tanimsiz = anahtar yolu kapali). Kodda varsayilan sir YOK.
+PROVISIONING_SECRET = os.getenv("PROVISIONING_SECRET", "").strip()
+_WINDOW_KEY = "provisioning:window"
+WINDOW_MAX_MINUTES = 30
 
 # Device token expiry
 DEVICE_TOKEN_EXPIRE_DAYS = 365
@@ -161,6 +167,26 @@ async def _log_audit(
     )
 
 
+# --- Kayit penceresi (S2) ---
+
+
+async def _window_remaining(request: Request) -> int:
+    """Acik pencerenin kalan saniyesi (0 = kapali). Redis yoksa KAPALI (fail-closed)."""
+    redis = getattr(request.app.state, "redis", None)
+    if redis is None:
+        return 0
+    try:
+        ttl = await redis.ttl(_WINDOW_KEY)
+        return max(int(ttl), 0)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Kayit penceresi okunamadi (redis): %s", e)
+        return 0
+
+
+class WindowRequest(BaseModel):
+    minutes: int = Field(default=10, ge=1, le=WINDOW_MAX_MINUTES)
+
+
 # --- Endpoints ---
 
 
@@ -172,13 +198,14 @@ async def register_device(
 ):
     """Register an ESP32 device and provision MQTT credentials.
 
-    This endpoint is open (no auth) so ESP32 devices can self-register
+    No user auth (ESP devices self-register), but gated by the admin window /
+    provision key (S2) so a random LAN/internet client cannot mint credentials.
     on first boot. If the device already exists and has credentials,
     returns 409 Conflict.
 
     Security:
     - IP-based rate limiting (max 3 registrations per minute per IP)
-    - Optional X-Provision-Key header validation
+    - Admin window (Redis TTL) or X-Provision-Key, else 403 PROVISIONING_CLOSED
 
     Flow:
     1. Validate device_id format
@@ -202,11 +229,18 @@ async def register_device(
         raise HTTPException(status_code=429, detail="Cok fazla kayit denemesi. 1 dakika bekleyin.")
     _register_attempts[client_ip].append(now_ts)
 
-    # Provisioning secret header kontrolu (opsiyonel ama varsa dogru olmali)
+    # Kayit kapisi (S2): admin penceresi acik VEYA gecerli provision key. Ikisi de yoksa RED.
     provision_key = request.headers.get("X-Provision-Key", "")
-    if provision_key and provision_key != PROVISIONING_SECRET:
-        logger.warning("Gecersiz provision key: IP=%s", client_ip)
-        raise HTTPException(status_code=403, detail="Gecersiz provision key")
+    key_ok = bool(PROVISIONING_SECRET) and bool(provision_key) and hmac.compare_digest(
+        provision_key.encode(), PROVISIONING_SECRET.encode()
+    )
+    if not key_ok and not await _window_remaining(request):
+        logger.warning("Kayit reddedildi (pencere kapali): device=%s IP=%s", body.device_id, client_ip)
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "PROVISIONING_CLOSED",
+                    "message": "Cihaz kaydi kapali. Admin panelden kayit penceresi acmali."},
+        )
 
     device_id = body.device_id
     device_type = body.type
@@ -424,6 +458,41 @@ async def register_device(
             topics=ProvisioningTopics(**topics),
         ).model_dump(),
     )
+
+
+@router.get("/window")
+async def get_window(request: Request, _user: User = Depends(require_admin)):
+    """Kayit penceresi durumu."""
+    kalan = await _window_remaining(request)
+    return ApiResponse(success=True, data={"open": kalan > 0, "remaining_seconds": kalan})
+
+
+@router.post("/window")
+async def open_window(
+    body: WindowRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_admin),
+):
+    """Yeni cihaz kaydi icin sureli pencere ac (1-30 dk)."""
+    redis = getattr(request.app.state, "redis", None)
+    if redis is None:
+        raise HTTPException(status_code=503, detail="Kayit penceresi icin Redis gerekli")
+    await redis.set(_WINDOW_KEY, str(user.id), ex=body.minutes * 60)
+    session.add(AuditLog(action="provisioning.window.open", new_value=f"{body.minutes} dk",
+                         user_id=user.id, user_email=user.email))
+    await session.commit()
+    logger.info("Kayit penceresi acildi: %d dk (%s)", body.minutes, user.email)
+    return ApiResponse(success=True, data={"open": True, "remaining_seconds": body.minutes * 60})
+
+
+@router.delete("/window")
+async def close_window(request: Request, _user: User = Depends(require_admin)):
+    """Kayit penceresini hemen kapat."""
+    redis = getattr(request.app.state, "redis", None)
+    if redis is not None:
+        await redis.delete(_WINDOW_KEY)
+    return ApiResponse(success=True, data={"open": False, "remaining_seconds": 0})
 
 
 @router.get("/devices")

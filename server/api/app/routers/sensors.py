@@ -152,7 +152,8 @@ async def get_sensor_history(
                 Device.type.in_(["sensor", "combo"]),
             )
         )
-        device_ids = [row[0] for row in result.all()]
+        # S13: DB'deki id Flux'a metin olarak girer -> bicim disi olanlari ele (enjeksiyon / tum liste bos DoS)
+        device_ids = [row[0] for row in result.all() if _DEVICE_ID_RE.match(row[0] or "")]
         if not device_ids:
             return ApiResponse(success=True, data=[])
         filter_parts = " or ".join([f'r["device_id"] == "{did}"' for did in device_ids])

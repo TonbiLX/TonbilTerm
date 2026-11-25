@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import logging
 from datetime import datetime, timezone
 
@@ -15,6 +16,8 @@ from app.models.database import async_session, Device
 from app.websocket.manager import ws_manager
 
 logger = logging.getLogger("tonbil.mqtt")
+
+_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,50}$")
 
 # MQTT topic pattern'leri
 TOPIC_TELEMETRY = "tonbil/devices/+/telemetry"
@@ -139,6 +142,10 @@ class MQTTService:
 
             device_id = topic_parts[2]
             message_type = topic_parts[3]
+            # S13: topic'ten gelen id DB'ye ve Flux sorgularina gider -> kati bicim
+            if not _DEVICE_ID_RE.match(device_id):
+                logger.warning("Gecersiz device_id topic'te, atlandi: %r", device_id[:60])
+                return
             raw = msg.payload.decode("utf-8").strip()
 
             if message_type == "status":
@@ -169,6 +176,10 @@ class MQTTService:
             pressure = payload.get("pressure") or payload.get("pres")
 
             point = Point("sensor_data").tag("device_id", device_id).time(datetime.now(timezone.utc))
+            if temperature is not None and not (-40.0 <= float(temperature) <= 85.0):
+                # BME280 olcum araligi disi = arizali/sahte; kayda gecme (grafik ve analiz bozulmasin)
+                logger.warning("Olcum araligi disi sicaklik atlandi: %s=%s", device_id, temperature)
+                temperature = None
             if temperature is not None:
                 point = point.field("temperature", float(temperature))
             if humidity is not None:
@@ -446,9 +457,10 @@ class MQTTService:
         elif command == "reboot":
             message = {"cmd": "reboot"}
         elif command == "config_update":
-            message = {"cmd": "config", **(payload or {})}
+            # S14: payload icindeki "cmd" anahtari komutu EZEMEZ (setRelay vb. kacirma)
+            message = {**{k: v for k, v in (payload or {}).items() if k != "cmd"}, "cmd": "config"}
         else:
-            message = {"cmd": command, **(payload or {})}
+            message = {**{k: v for k, v in (payload or {}).items() if k != "cmd"}, "cmd": command}
 
         self._client.publish(topic, json.dumps(message), qos=1)
         logger.info("Komut gonderildi: device=%s, cmd=%s", device_id, message.get("cmd", command))
