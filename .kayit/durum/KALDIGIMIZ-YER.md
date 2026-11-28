@@ -11,9 +11,9 @@ _Son güncelleme: 2026-11-28 03:40 · host EMRE_
   3. Eval log satırı efektif sıcaklığı bassın; oda ağırlığı değişikliğini audit'le; röle yinelenen Influx yazımı.
   4. E0F9 (Salon) nem=0 sensörü incele; bayat combo-0D95 kaydını temizle; enerji `runtime_minutes`=0.
   5. Taşıma sonrası: S7, S6, S11/S12, S15; **SEN:** S4 (OTA şifresi, kombi kartı flash onayı).
-  6. **SEN:** dal `guvenlik-mcp-2026-11` → main + push kararı.
+  6. **SEN:** dal push'landı — `main`'e birleştirme kararı (PR: github.com/TonbiLX/TonbilTerm/pull/new/guvenlik-mcp-2026-11).
 - **Açık konular:** S4 · S6 · S7 · S11/S12 · S15 · S16 · S10 kalanı · panel kartı görsel doğrulanmadı · MCP sayaçları bellek içi (restart'ta sıfır).
-- **Git:** dal `guvenlik-mcp-2026-11`, upstream yok (push yok). 28.11 değişiklikleri commit edildi; çalışma ağacında yalnız eski CRLF gürültüsü + `screenshot/` ilgisiz dosyalar + `panel/tsconfig.tsbuildinfo`.
+- **Git:** dal `guvenlik-mcp-2026-11` origin'e push'landı (28.11, senkron 0/0); `main`'e henüz birleşmedi. 28.11 değişiklikleri commit edildi; çalışma ağacında yalnız eski CRLF gürültüsü + `screenshot/` ilgisiz dosyalar + `panel/tsconfig.tsbuildinfo`.
 - **Pencere:** temiz — 03:20: `/api/health` 200, `/api/mcp/durum` anonim 401 / admin state=aktif, MQTT 0 red, ısıtma eval çalışıyor, `/settings` yeni chunk'ı sunuyor, APK'lar 206.
 
 ## Detay nerede
