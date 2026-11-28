@@ -50,7 +50,9 @@ import PaletteIcon from '@mui/icons-material/Palette';
 import LockIcon from '@mui/icons-material/Lock';
 import LocationOnIcon from '@mui/icons-material/LocationOn';
 import SearchIcon from '@mui/icons-material/Search';
+import SmartToyIcon from '@mui/icons-material/SmartToy';
 import AppLayout from '@/components/layout/AppLayout';
+import McpStatusPanel from '@/components/settings/McpStatusPanel';
 import { useAuth } from '@/hooks/useAuth';
 import { apiClient } from '@/lib/api';
 import { useUiStore } from '@/stores/uiStore';
@@ -726,6 +728,19 @@ export default function SettingsPage() {
             )}
           </AccordionDetails>
         </Accordion>}
+
+        {/* YAPO / MCP baglantisi — sadece admin */}
+        {isAdmin && (
+          <Accordion sx={{ mb: 1 }} slotProps={{ transition: { unmountOnExit: true } }}>
+            <AccordionSummary expandIcon={<ExpandMoreIcon />}>
+              <SmartToyIcon sx={{ mr: 2, color: 'primary.main' }} />
+              <Typography fontWeight={600}>YAPO / MCP Baglantisi</Typography>
+            </AccordionSummary>
+            <AccordionDetails>
+              <McpStatusPanel />
+            </AccordionDetails>
+          </Accordion>
+        )}
 
         {/* Kullanici Yonetimi Dialog — sadece admin acabilir */}
         {isAdmin &&

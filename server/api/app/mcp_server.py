@@ -31,13 +31,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from jose import jwt
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, func, select
 
 from app.config import settings
 from app.models.database import AuditLog, Base, User, async_session
+from app.models.schemas import ApiResponse
+from app.routers.auth import require_admin
 
 logger = logging.getLogger("tonbil.mcp")
 router = APIRouter()
@@ -54,6 +56,24 @@ MCP_ALLOWED_MODES = ("auto", "schedule", "manual_off")
 WRITE_LIMIT = 6            # pencere basina yazma
 WRITE_WINDOW_S = 600       # 10 dakika
 _write_log: dict[int, deque] = defaultdict(deque)
+
+# Panel "MCP durumu" karti icin surec-ici sayaclar (workers=1; API yeniden baslayinca sifirlanir).
+# Okuma araclari audit'e yazilmaz — gorunurluk buradan gelir. Arguman/sir TUTULMAZ.
+_STATS_STARTED = datetime.now(timezone.utc)
+_stats_tools: dict[str, dict] = defaultdict(lambda: {"calls": 0, "errors": 0, "last_at": None, "last_error": None})
+_stats_auth = {"fails": 0, "last_fail_at": None}
+_stats_last_call: dict = {"at": None, "tool": None, "key": None}
+
+
+def _note_call(tool: str, key_name: str, error: str | None) -> None:
+    now = datetime.now(timezone.utc)
+    s = _stats_tools[tool]
+    s["calls"] += 1
+    s["last_at"] = now
+    if error is not None:
+        s["errors"] += 1
+        s["last_error"] = error[:200]
+    _stats_last_call.update(at=now, tool=tool, key=key_name)
 
 
 class McpApiKey(Base):
@@ -550,6 +570,94 @@ async def _call_tool(request: Request, key: McpApiKey, user: User, params: dict)
     return {"content": [{"type": "text", "text": text}], "isError": False}
 
 
+AKTIF_ESIK = timedelta(hours=24)
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt else None
+
+
+@router.get("/durum")
+async def mcp_durum(_admin: User = Depends(require_admin)):
+    """Panel icin MCP baglanti durumu (yalniz admin). Anahtar hash'i/degeri DONMEZ."""
+    now = datetime.now(timezone.utc)
+    async with async_session() as session:
+        rows = (await session.execute(
+            select(McpApiKey, User.email).join(User, User.id == McpApiKey.user_id, isouter=True)
+            .order_by(McpApiKey.created_at)
+        )).all()
+        writes = (await session.execute(
+            select(AuditLog).where(AuditLog.action.like("mcp.%"))
+            .order_by(AuditLog.created_at.desc()).limit(15)
+        )).scalars().all()
+
+    keys = []
+    for k, email in rows:
+        keys.append({
+            "name": k.name,
+            "user_email": email,
+            "created_at": _iso(k.created_at),
+            "last_used_at": _iso(k.last_used_at),
+            "revoked": k.revoked_at is not None,
+            "revoked_at": _iso(k.revoked_at),
+        })
+    active_keys = [k for k, _ in rows if k.revoked_at is None]
+    last_used = max((k.last_used_at for k in active_keys if k.last_used_at), default=None)
+    if not active_keys:
+        state = "anahtar_yok"
+    elif last_used and now - last_used <= AKTIF_ESIK:
+        state = "aktif"
+    elif last_used:
+        state = "bosta"
+    else:
+        state = "kullanilmadi"
+
+    recent = []
+    for w in writes:
+        try:
+            nv = json.loads(w.new_value or "{}")
+        except ValueError:
+            nv = {}
+        args = dict(nv.get("args") or {})
+        recent.append({
+            "at": _iso(w.created_at),
+            "tool": w.action.removeprefix("mcp."),
+            "key": (w.old_value or "").removeprefix("key="),
+            "istek_sahibi": args.pop("istek_sahibi", None),
+            "args": args,
+            "sonuc": nv.get("sonuc"),
+        })
+
+    tools = []
+    for t in TOOLS:
+        s = _stats_tools.get(t["name"]) or {"calls": 0, "errors": 0, "last_at": None, "last_error": None}
+        tools.append({
+            "name": t["name"],
+            "write": t["name"] in _WRITE_TOOLS,
+            "calls": s["calls"],
+            "errors": s["errors"],
+            "last_at": _iso(s["last_at"]),
+            "last_error": s["last_error"],
+        })
+
+    return ApiResponse(success=True, data={
+        "state": state,
+        "endpoint": "/api/mcp",
+        "server": {"name": SERVER_NAME, "version": SERVER_VERSION, "protocols": list(SUPPORTED_PROTOCOLS)},
+        "limits": {"write_limit": WRITE_LIMIT, "write_window_s": WRITE_WINDOW_S,
+                   "min_target": MCP_MIN_TARGET, "max_target": MCP_MAX_TARGET},
+        "last_used_at": _iso(last_used),
+        "stats_since": _iso(_STATS_STARTED),
+        "last_call": {"at": _iso(_stats_last_call["at"]), "tool": _stats_last_call["tool"],
+                      "key": _stats_last_call["key"]},
+        "auth_fails": _stats_auth["fails"],
+        "last_auth_fail_at": _iso(_stats_auth["last_fail_at"]),
+        "keys": keys,
+        "tools": tools,
+        "recent_writes": recent,
+    })
+
+
 @router.get("")
 async def mcp_get():
     # Stateless sunucu: sunucu->istemci SSE akisi yok.
@@ -565,6 +673,8 @@ async def mcp_delete():
 async def mcp_post(request: Request):
     auth = await _authenticate(request)
     if auth is None:
+        _stats_auth["fails"] += 1
+        _stats_auth["last_fail_at"] = datetime.now(timezone.utc)
         return JSONResponse(
             {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Yetkisiz"}},
             status_code=401,
@@ -603,13 +713,18 @@ async def mcp_post(request: Request):
     if method == "tools/list":
         return JSONResponse(_rpc_result(id_, {"tools": TOOLS}))
     if method == "tools/call":
+        tool_name = params.get("name")
+        tool_name = tool_name if tool_name in _TOOL_NAMES else "(bilinmeyen)"
         try:
             result = await _call_tool(request, key, user, params)
+            _note_call(tool_name, key.name, None)
         except ToolError as e:
             result = {"content": [{"type": "text", "text": str(e)}], "isError": True}
+            _note_call(tool_name, key.name, str(e))
         except Exception:  # noqa: BLE001
             logger.exception("MCP arac hatasi: %s", params.get("name"))
             result = {"content": [{"type": "text", "text": "Sunucu hatasi"}], "isError": True}
+            _note_call(tool_name, key.name, "Sunucu hatasi")
         return JSONResponse(_rpc_result(id_, result))
     return JSONResponse(_rpc_error(id_, -32601, f"Method not found: {method}"))
 

@@ -12,6 +12,7 @@ import type {
   EnergyDaily,
   Alert,
   Profile,
+  McpStatus,
 } from '@/types';
 
 class ApiError extends Error {
@@ -65,7 +66,7 @@ function mapRoom(raw: Record<string, unknown>): Room {
     id: raw.id as number,
     name: raw.name as string,
     icon: (raw.icon as string) || 'room',
-    weight: (raw.weight as number) || 1.0,
+    weight: (raw.weight as number) ?? 1.0, // 0 gecerli agirlik (karara girmez); || onu 1.0 yapiyordu
     minTemp: (raw.min_temp as number) || 5.0,
     sortOrder: (raw.sort_order as number) || 0,
     currentTemp: (raw.current_temp as number) ?? null,
@@ -497,5 +498,7 @@ export const apiClient = {
       method: 'PUT',
       body: JSON.stringify(prefs),
     }),
+
+  // MCP (YAPO) baglanti durumu — yalniz admin
+  getMcpStatus: () => request<McpStatus>('/api/mcp/durum'),
 };
-                                                                                                                                                                                        

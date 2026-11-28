@@ -159,3 +159,42 @@ export interface WsMessage {
   data?: Record<string, unknown>;
   payload?: unknown;
 }
+
+// MCP (YAPO masa robotu) baglanti durumu — GET /api/mcp/durum
+export type McpState = 'aktif' | 'bosta' | 'kullanilmadi' | 'anahtar_yok';
+
+export interface McpStatus {
+  state: McpState;
+  endpoint: string;
+  server: { name: string; version: string; protocols: string[] };
+  limits: { write_limit: number; write_window_s: number; min_target: number; max_target: number };
+  last_used_at: string | null;
+  stats_since: string;
+  last_call: { at: string | null; tool: string | null; key: string | null };
+  auth_fails: number;
+  last_auth_fail_at: string | null;
+  keys: Array<{
+    name: string;
+    user_email: string | null;
+    created_at: string | null;
+    last_used_at: string | null;
+    revoked: boolean;
+    revoked_at: string | null;
+  }>;
+  tools: Array<{
+    name: string;
+    write: boolean;
+    calls: number;
+    errors: number;
+    last_at: string | null;
+    last_error: string | null;
+  }>;
+  recent_writes: Array<{
+    at: string | null;
+    tool: string;
+    key: string;
+    istek_sahibi: string | null;
+    args: Record<string, unknown>;
+    sonuc: string | null;
+  }>;
+}
